@@ -1,0 +1,73 @@
+# .github/workflows/deploy-app.yml — serverless (Lambda) deploy (gated on the secure pipeline)
+name: Deploy App
+on:
+  workflow_run:
+    workflows: ["Tudovu Secure Pipeline"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      stage:
+        description: "Redeploy as a separate SDLC phase (dev/test/prod) in its own stack. Leave blank for the primary stack."
+        required: false
+        type: string
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  deploy:
+    # Auto: only after the secure pipeline passes. Manual: always (workflow_dispatch).
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure AWS (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.TUDOVU_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.TUDOVU_AWS_REGION || 'us-east-1' }}
+      - name: Package Lambda
+        run: |
+          # Your app must export a Lambda handler (see infra/app.yaml LambdaHandler).
+          if [ -f package.json ]; then
+            RUNTIME=nodejs22.x; HANDLER=index.handler
+            if [ -f package-lock.json ]; then npm ci --omit=dev; else npm install --omit=dev; fi
+            zip -qr app.zip . -x ".git/*" ".github/*" "infra/*" "*.md"
+          elif [ -f requirements.txt ]; then
+            RUNTIME=python3.12; HANDLER=lambda_function.lambda_handler
+            pip install -r requirements.txt -t build >/dev/null
+            cp -r ./*.py build/ 2>/dev/null || true
+            ( cd build && zip -qr ../app.zip . )
+          elif [ -f go.mod ]; then
+            RUNTIME=provided.al2023; HANDLER=bootstrap
+            CGO_ENABLED=0 GOOS=linux go build -o bootstrap .
+            zip -q app.zip bootstrap
+          else
+            echo "No recognized runtime to package for Lambda."; exit 1
+          fi
+          echo "RUNTIME=$RUNTIME" >> "$GITHUB_ENV"
+          echo "HANDLER=$HANDLER" >> "$GITHUB_ENV"
+      - name: Upload code + deploy
+        env:
+          STAGE_INPUT: ${{ github.event.inputs.stage }}
+          REPO_NAME: ${{ github.event.repository.name }}
+          REPO_FULL: ${{ github.repository }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          ACCOUNT=$(aws sts get-caller-identity --query Account --output text)
+          BUCKET="tudovu-lambda-code-${ACCOUNT}-us-east-1"
+          aws s3api head-bucket --bucket "$BUCKET" 2>/dev/null || aws s3 mb "s3://$BUCKET" --region us-east-1
+          KEY="${REPO_NAME}-${GIT_SHA}.zip"
+          aws s3 cp app.zip "s3://$BUCKET/$KEY" --region us-east-1
+          # Phase-scoped stack: a dispatched stage deploys an isolated <repo>-<stage>-fn
+          # stack (Save Game); the auto path leaves the primary <repo>-fn stack untouched.
+          # $STAGE_INPUT / $REPO_NAME come from the step's env: block, never from a
+          # GitHub Actions expression — see DEPLOY_STEP_ENV_YAML.
+          STAGE=$(printf '%s' "${STAGE_INPUT:-}" | tr -cd 'a-z0-9._-' | cut -c1-32)
+          SUFFIX=""
+          [ -n "$STAGE" ] && SUFFIX="-$STAGE"
+          APP_STACK="tudovu-${REPO_NAME}${SUFFIX}-fn"
+          EFFECTIVE_STAGE="${STAGE:-}"
+          STAGE_TAG=""
+          [ -n "$EFFECTIVE_STAGE" ] && STAGE_TAG="tudovu:stage=$EFFECTIVE_STAGE"
+          aws cloudformation deploy --template-file infra/app.yaml --stack-name "$APP_STACK" --capabilities CAPABILITY_IAM --region us-east-1 --tags "tudovu:repo=$REPO_FULL" $STAGE_TAG --parameter-overrides CodeS3Bucket="$BUCKET" CodeS3Key="$KEY" LambdaRuntime="$RUNTIME" LambdaHandler="$HANDLER"
