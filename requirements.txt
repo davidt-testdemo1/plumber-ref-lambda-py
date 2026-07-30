@@ -1,0 +1,2 @@
+# Intentionally empty: the packager selects the Python runtime by the presence
+# of this file, and a dependency-free control keeps the Trivy surface at zero.
